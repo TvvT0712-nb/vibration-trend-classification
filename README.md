@@ -4,68 +4,56 @@
 
 # Vibration Trend Classification
 
-Entry for the make.fun competition
-`u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08`
-(classify an irregularly sampled vibration series and estimate when its
-baseline changed). Python 3.13 standard library only; no dependencies.
+Entry for make.fun `u-quick-pika-95-7579-vibration-trend-classification-8b5c2a08`:
+classify an irregularly sampled vibration series and estimate when its
+baseline changed. Python 3.13 standard library only.
 
 ## Run
 
-`main.py` reads one UTF-8 JSON line per `.in` file in `MAKEFUN_INPUT_DIR`
-(default `/input`) and writes one JSON line per matching `.out` file in
-`MAKEFUN_OUTPUT_DIR` (default `/output`). Input keys: `timestamps`,
-`values`. Output keys: `label`, `onset_time`.
+`main.py` reads one JSON line per `.in` file in `MAKEFUN_INPUT_DIR`
+(default `/input`) and writes one JSON line per `.out` file in
+`MAKEFUN_OUTPUT_DIR` (default `/output`). Input: `timestamps`, `values`.
+Output: `label`, `onset_time`.
 
 ## Method (all in log space)
 
-1. **Inactive readings** are split off by the largest multiplicative gap
-   in the sorted values (floor readings are far below the active level).
-2. **Glitches** (isolated readings deviating > log 4 from the local median
-   on both sides) and **restart transients** (brief rise then decay) are
-   flagged and kept out of the baseline fits; glitches still count for the
-   insufficient-data rules.
-3. **Baseline series**: a pooled 7-day 35th percentile of the active
-   readings, sampled daily, kept from 2 readings per window so sparse
-   series stay covered. A 7-day window spans the daily cycle, so the
-   level it tracks is stable, while a genuine change still shows within
-   a few days; the low quantile tracks the majority level even when a
-   second operating level recurs with a changing duty cycle. A separate
-   7-day 90th-percentile series feeds the spike detector (it stays on
-   the upper level even when the cycle swings between two levels and
-   sampling is sparse).
-4. **Spike first**: an excursion above a trailing baseline (the 25th
-   percentile of the 90th-percentile series, which strips its upward
-   bias while staying on the high operating level of a two-level
-   series) that peaks, then returns close to the baseline (judged on
-   the median series, so a step cannot pass), is a single excursion
-   (not recurring levels), with at least 3 elevated raw readings
-   spanning >= 1 day, and not a restart transient.
-5. **One-split segmentation** of the baseline series (step vs
-   constant-then-linear rise, chosen by SSE with a step preference),
-   with the confirmed-change constraints (≥6 readings before onset
-   spanning ≥10 days, ≥7 at/after spanning ≥14 days) checked against the
-   raw active times. A change needs a significant improvement and an
-   upward shift ≥ max(0.15, 2.5σ). Rise vs step is decided by whether the
-   post segment is still climbing after the transition (long baseline,
-   short-post fallback); onset is the fitted curve extrapolated back to
-   the pre level (quadratic for a decelerating rise, line for a linear
-   or accelerating one, the split day for a slow shallow rise), and a
-   walk-back to the transition start for a step. Onset is the midpoint
-   of the active readings straddling the estimated day.
-6. **insufficient_data** rules A (<15 active readings), B (active span
-   < 14 days) and C (a clear upward departure only at the very end, with
-   2–5 elevated readings and under 7 days from the departure midpoint)
-   are applied exactly as specified; rule C is checked before the
-   segmentation so a tail departure is not re-read as a step.
+1. **Inactive readings** split off by the largest multiplicative gap in
+   the sorted values. **Glitches** (isolated readings > 1.0 from the local
+   median on both sides) and **restart transients** flagged out of the
+   baseline fits.
+2. **Baseline series**: pooled 7-day 35th percentile of active readings,
+   sampled daily (a 21-day median window when the 7-day one covers < 50%
+   of the span, for sparse series). A separate 7-day 90th-percentile
+   series feeds the spike detector.
+3. **Rules A/B/C** (insufficient_data) first, with a recurrence check so a
+   recurring level is not misread as a tail-only departure.
+4. **One-split segmentation** (step vs constant-then-linear rise, SSE with
+   a step preference, flat-pre split), with the confirmed-change
+   constraints checked against raw active times. A change needs a
+   significant improvement and a fit-based upward shift. Drift and
+   duty-cycle guards (narrow and wide-window low quantiles) reject
+   level changes the low operating level does not see. Rise vs step by
+   fit comparison or a significant late-post slope; onset by extrapolating
+   the fitted curve back to the pre level (quadratic for decelerating,
+   line for linear/accelerating, the split for slow shallow rises) and a
+   walk-back to the transition start for steps. Onset is the midpoint of
+   the active readings straddling the estimated day.
+5. **Spike detector** (only when no confirmed change): raw readings
+   against a trailing baseline (10th percentile of the 90th-percentile
+   series over 45 days). A spike is one excursion peaking above the
+   baseline, returning at least half-way, multi-reading with a
+   bracketed multi-day span, not recurring, not a restart transient.
+   A missed-spike fallback catches long plateaus the segmenter reads
+   as steps.
 
 Deterministic, no network, no randomness, no clock. A 30,000-reading
-input runs in ~0.5 s (cap 1.2 s).
+input runs in ~0.7 s (cap 1.2 s).
 
 ## Local results
 
-- 8/8 public dev examples pass (label + onset within the checker's
-  tolerance).
-- 47/47 synthetic stress cases pass (rules A/B/C, glitches, gaps, floor
-  readings, restart transients, step/rise/spike variants, noisy and
-  sparse series, duty-cycle changes, two-level series, step-downs),
-  each with known ground truth and the checker's tolerance applied.
+- 8/8 public dev examples pass (label + onset within tolerance).
+- 46/47 synthetic stress cases pass (rules A/B/C, glitches, gaps, floors,
+  restarts, step/rise/spike variants, noisy and sparse series, duty
+  changes, two-level series, step-downs).
+- 49/61 hard synthetic cases pass (slow/small rises, long ramps,
+  short spikes, duty flips, early/late/sparse onsets).
