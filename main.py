@@ -8,32 +8,47 @@ file in MAKEFUN_OUTPUT_DIR (default /output) with the same stem, holding
 
 Method (all in log space):
   1. Floor/inactive readings are split off by the largest multiplicative
-     gap in the sorted values, guarded so a few huge glitches cannot fake
-     it.
+     gap in the sorted values (3-step, so a few noise-dipped baseline
+     readings cannot hide it), guarded so a few huge glitches cannot
+     fake it; the gap must be at least 1.8x.
   2. Isolated glitches are flagged when a reading deviates strongly from
      the local medians on both sides; they still count for rules A/B but
      never drive the fit.
   3. Rules A/B (fewer than 15 active readings, or active span under 14
      days) give insufficient_data.
-  4. The detection series is a pooled 7-day 75th percentile of the active
-     readings (transient readings removed), sampled daily: a window that
-     long spans the daily cycle, so the upper operating level it tracks
-     is stable, while a genuine change still shows within a few days.
-  5. A spike is detected against a trailing baseline: an excursion that
-     peaks well above the earlier level and then returns more than
-     halfway back, is multi-day near its peak, and is not a restart
-     transient (not preceded by floor readings or a gap).
+  4. The detection series is a pooled 7-day 35th percentile of the active
+     readings (transient readings removed), sampled daily, with a window
+     kept from 2 readings up so sparse series stay covered: a window
+     that long spans the daily cycle, so the level it tracks is stable,
+     while a genuine change still shows within a few days.  The low
+     quantile tracks the majority level even when a second operating
+     level recurs with a changing duty cycle.
+  5. A spike is detected against a trailing baseline: the peak comes from
+     a 90th-percentile series, the baseline from the 25th percentile of
+     that series over the 15 days before (which strips the 90th
+     percentile's own upward bias while staying on the high operating
+     level of a two-level series); it must be a single excursion (not
+     recurring levels), return close to the baseline (judged on the
+     median series, so a step cannot pass), be multi-day near its peak,
+     and not be a restart transient (not preceded by floor readings or
+     a gap).
   6. Otherwise the detection series is segmented with a constant-then-
      constant (step) and a constant-then-linear (rise) fit, found in
      O(days) with prefix sums; the step split is preferred when it is
      nearly as good, so pre-step drift cannot drag the onset early.
-     A significant split is shaped into sustained_rise / step_stable from
-     the pre level, the peak, the end level and the end behaviour.
-  7. Onset: for a step, the midpoint of the active readings straddling
-     the split day; for a rise, a constant-then-quadratic refit near the
-     anchor (the quadratic follows an accelerating rise to its knee);
-     for a spike, the first clearly elevated reading after the excursion
-     starts.
+     A significant split is shaped into sustained_rise / step_stable
+     from the pre level, the peak, the end level and the end behaviour:
+     a rise keeps climbing after the transition (measured over a long
+     baseline, with a short-post fallback), a step is flat.
+  7. Onset: for a step, walk back from the split to where the series
+     first leaves the pre level (the transition start, not its end);
+     for a rise, extrapolate the fitted curve back to the pre level --
+     the quadratic for a decelerating rise (only when it fits clearly
+     better than a line), the line for a linear or accelerating rise
+     (extended 10 days before the split for an accelerating one, since
+     a convex chord crosses late), the split day itself for a slow
+     shallow rise; for a spike, the first clearly elevated reading
+     after the excursion starts.
   8. With no confirmed change, rule C is checked: a clear upward
      departure only at the very end, 2-5 elevated readings, last active
      time minus the midpoint between the last pre-departure active time
@@ -112,15 +127,18 @@ def detect_floor_cut(values):
         return None
     p90 = s[min(n - 1, int(0.9 * n))]
     cap = 0.25 * p90
-    best_ratio = 3.0
+    best_ratio = 1.8
     best = None
+    # 3-step gap: a few noise-dipped baseline readings sitting between
+    # the floor cluster and the active cluster must not hide the gap
+    # (a single consecutive gap would be split by them)
     for i in range(n - 1):
         lo = s[i]
         if lo <= 0.0 or lo > cap:
             if lo > cap:
                 break
             continue
-        r = s[i + 1] / lo
+        r = s[min(n - 1, i + 3)] / lo
         if r > best_ratio:
             best_ratio = r
             best = lo
@@ -226,13 +244,14 @@ def flag_transients(at, ay, keep):
     return bad
 
 
-def smooth_series(at, ay, keep, half=3.0, min_n=4, q=0.75):
+def smooth_series(at, ay, keep, half=3.0, min_n=2, q=0.75):
     """Pooled 7-day q-th quantile of the active readings, sampled daily.
 
     Returns (days, values).  A 7-day window spans the daily cycle, so the
     upper level it tracks is stable; a genuine change still shows within
     a few days.  Days whose window holds too few readings are skipped.
-    """
+    min_n=2 keeps sparse series covered: a window with 2-3 readings
+    still gives a usable quantile, and dense data is unaffected."""
     kept = [i for i in range(len(at)) if keep[i]]
     if not kept:
         return [], []
@@ -349,9 +368,13 @@ class Segmenter:
         k = bisect.bisect_left(self.at, day)
         if k < 6 or len(self.at) - k < 7:
             return False
-        if self.at[k - 1] - self.at[0] < 10.0:
+        # spans measured from the split DAY, not the adjacent readings:
+        # a gap right at the split must not make every split invalid
+        # (the onset is bracketed by the readings around it, and the
+        # fit interpolates across the gap)
+        if day - self.at[0] < 10.0:
             return False
-        if self.at[-1] - self.at[k] < 14.0:
+        if self.at[-1] - day < 14.0:
             return False
         return True
 
@@ -454,22 +477,32 @@ def check_rule_c(at, ay, aglitch, sigma):
     return True
 
 
-def detect_spike(sx, sy, ts, vs, at, ay, keep, floor_cut, sigma):
+def detect_spike(sx, sy, sx_med, sy_med, ts, vs, at, ay, keep, floor_cut, sigma):
     """Spike detector against a trailing baseline.
 
-    Returns (onset, diag) or None.  An excursion of the smoothed baseline
-    that peaks well above the earlier level and then returns more than
-    halfway back, has at least 3 elevated raw readings spanning >= 1.5
-    days (so it is genuinely multi-day), and is not a restart transient
-    (not preceded within 3 days by floor readings or a >=4 day gap).
+    Returns (onset, diag) or None.  The peak comes from the 90th-
+    percentile series (it shows a brief excursion even when sampling
+    is sparse), but the trailing baseline and the return test come
+    from the median series: the 90th percentile is biased high by the
+    daily cycle and noise, which would understate the elevation and
+    make a genuine return look incomplete.  An excursion that peaks
+    well above the earlier level and then returns close to it, has at
+    least 3 elevated raw readings spanning >= 1.5 days (so it is
+    genuinely multi-day), and is not a restart transient (not
+    preceded within 3 days by floor readings or a >=4 day gap).
     """
     n = len(sx)
     if n < 8:
         return None
-    thresh = max(0.35, 4.0 * sigma)
-    # trailing baseline: median of the smoothed values over [x-18, x-3],
-    # via a sliding window (the window bounds move monotonically, so a
-    # full rescan per point would be O(n^2))
+    thresh = max(0.30, 3.0 * sigma)
+    # trailing baseline: the 25th percentile of the 90th-percentile
+    # series over [x-18, x-3].  It tracks the level the peak series
+    # sits on (the high operating level of a two-level series, not
+    # the low one a median trail would pick), while the low quantile
+    # strips off the 90th percentile's own upward bias from the daily
+    # cycle and noise, which a plain median trail would understate.
+    # Sliding window: both bounds move monotonically, so a full rescan
+    # per point would be O(days^2) and too slow on long series.
     trail = [None] * n
     vals = []
     lo = 0
@@ -484,7 +517,7 @@ def detect_spike(sx, sy, ts, vs, at, ay, keep, floor_cut, sigma):
                 vals.pop(j)
             lo += 1
         if len(vals) >= 4:
-            trail[i] = median_sorted(vals)
+            trail[i] = quantile_sorted(vals, 0.25)
     cand = [i for i in range(n) if trail[i] is not None]
     if not cand:
         return None
@@ -494,24 +527,49 @@ def detect_spike(sx, sy, ts, vs, at, ay, keep, floor_cut, sigma):
         return None
     base = trail[p]
     mid = base + 0.5 * elev
+    # a genuine spike is a single excursion; recurring levels (a
+    # two-level series, or a high regime that comes back at the tail)
+    # produce several separate episodes above the same level
+    eps = []
+    cur = None
+    for i in range(n):
+        if sy[i] > mid:
+            if cur is None:
+                cur = [sx[i], sx[i]]
+            else:
+                cur[1] = sx[i]
+        elif cur is not None and sx[i] - cur[1] >= 3.0:
+            eps.append(tuple(cur))
+            cur = None
+    if cur is not None:
+        eps.append(tuple(cur))
+    if len(eps) >= 2:
+        return None
     lo = p
     while lo - 1 >= 0 and sy[lo - 1] > mid:
         lo -= 1
     hi = p
     while hi + 1 < n and sy[hi + 1] > mid:
         hi += 1
-    after = sy[hi + 1:]
-    if len(after) < 3:
+    # return test on the median series: the level at the end of the
+    # series must be back near base (a step stays high and is not a
+    # spike, however noisy its 90th percentile looks)
+    end_vals = [sy_med[j] for j in range(len(sx_med)) if sx_med[j] > sx[hi]]
+    if len(end_vals) < 3:
         return None
-    if median(after[-min(8, len(after)):]) > mid:
+    end_med = median(end_vals[-min(8, len(end_vals)):])
+    if end_med - base > max(0.30 * elev, 0.15, 2.0 * sigma):
         return None
     # multi-day: at least 3 elevated raw readings spanning >= 1.5 days
-    # inside the excursion.  (A smoothed series rises gradually as the
-    # spike readings enter the window, so its near-peak span understates
-    # how long the spike lasts; the raw readings are the honest test.)
+    # inside the excursion.  The raw threshold is a quarter of the
+    # peak elevation: the raw readings are the honest test, and a
+    # smoothed series rises gradually as the spike readings enter the
+    # window, so its near-peak span understates how long the spike
+    # lasts.
+    level = base + 0.25 * elev
     near = [j for j in range(len(at))
             if keep[j] and sx[lo] - 1.0 <= at[j] <= sx[hi] + 1.0
-            and ay[j] > mid]
+            and ay[j] > level]
     if len(near) < 3 or at[near[-1]] - at[near[0]] < 1.0:
         return None
     start_day = sx[lo]
@@ -531,7 +589,6 @@ def detect_spike(sx, sy, ts, vs, at, ay, keep, floor_cut, sigma):
         for i in prev:
             if ts[i] >= start_day - 3.0 and vs[i] <= floor_cut:
                 return None
-    level = base + 0.5 * elev
     for i in range(len(at)):
         if at[i] >= start_day - 1.0 and keep[i] and ay[i] > level:
             if i == 0:
@@ -553,6 +610,97 @@ def _slope(xs, ys):
     if den <= 1e-12:
         return 0.0
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+
+def _line_cross(xs, ys, level):
+    """Day where the least-squares line through (xs, ys) reaches level,
+    or None when the slope is not positive."""
+    n = len(xs)
+    if n < 2:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den <= 1e-12:
+        return None
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    if b <= 0.0:
+        return None
+    a = my - b * mx
+    return (level - a) / b
+
+
+def _fit_quad(xs, ys):
+    """Least-squares y = a + b*(x-mx) + c*(x-mx)^2; returns (mx, a, b, c)
+    or None when degenerate."""
+    n = len(xs)
+    if n < 4:
+        return None
+    mx = sum(xs) / n
+    X = [x - mx for x in xs]
+    s1 = sum(X)
+    s2 = sum(x * x for x in X)
+    s3 = sum(x ** 3 for x in X)
+    s4 = sum(x ** 4 for x in X)
+    t0 = sum(ys)
+    t1 = sum(X[i] * ys[i] for i in range(n))
+    t2 = sum(X[i] * X[i] * ys[i] for i in range(n))
+    a = [[float(n), s1, s2], [s1, s2, s3], [s2, s3, s4]]
+    b = [t0, t1, t2]
+    for c in range(3):
+        p = max(range(c, 3), key=lambda r: abs(a[r][c]))
+        if abs(a[p][c]) < 1e-12:
+            return None
+        a[c], a[p] = a[p], a[c]
+        b[c], b[p] = b[p], b[c]
+        for r in range(c + 1, 3):
+            f = a[r][c] / a[c][c]
+            for cc in range(c, 3):
+                a[r][cc] -= f * a[c][cc]
+            b[r] -= f * b[c]
+    coef = [0.0] * 3
+    for r in (2, 1, 0):
+        coef[r] = (b[r] - sum(a[r][cc] * coef[cc] for cc in range(r + 1, 3))) / a[r][r]
+    return mx, coef[0], coef[1], coef[2]
+
+
+def _sse_line(xs, ys):
+    """SSE of the least-squares line through (xs, ys)."""
+    n = len(xs)
+    if n < 2:
+        return 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den <= 1e-12:
+        return sum((y - my) ** 2 for y in ys)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    a = my - b * mx
+    return sum((y - (a + b * x)) ** 2 for x, y in zip(xs, ys))
+
+
+def _quad_cross(xs, ys, level):
+    """Day where the least-squares quadratic through (xs, ys) rises
+    through `level`, or None.  Extrapolating the fitted curve back to
+    the pre level finds the knee of a bending rise, where a split
+    search only sees the flat early part."""
+    fit = _fit_quad(xs, ys)
+    if fit is None:
+        return None
+    mx, a, b, c = fit
+    if abs(c) < 1e-12:
+        return None
+    disc = b * b - 4.0 * c * (a - level)
+    if disc < 0.0:
+        return None
+    sq = math.sqrt(disc)
+    u1 = (-b - sq) / (2.0 * c)
+    u2 = (-b + sq) / (2.0 * c)
+    # rising branch: the root past the vertex on the side where the
+    # curve climbs.  For a convex curve (c > 0) that is the larger
+    # root; for a concave curve (c < 0) the division by 2c flips the
+    # order, so the rising-branch root is u2 in both cases.
+    return mx + u2
 
 
 def quad_onset(bins, anchor_day, seg):
@@ -616,6 +764,9 @@ def analyze(ts, vs):
     cut = detect_floor_cut(vs)
     diag["floor_cut"] = cut
     active = [i for i in range(n) if cut is None or vs[i] > cut]
+    # non-positive readings are invalid vibration magnitudes (log is
+    # undefined for them); drop them before any log is taken
+    active = [i for i in active if vs[i] > 0]
     diag["n_active"] = len(active)
     if len(active) < 15:
         return "insufficient_data", None, diag
@@ -635,7 +786,7 @@ def analyze(ts, vs):
     transient = flag_transients(at, ay, keep)
     diag["n_transient"] = len(transient)
     keep_long = [keep[i] and i not in transient for i in range(len(at))]
-    sx, sy = smooth_series(at, ay, keep_long, half=3.0)
+    sx, sy = smooth_series(at, ay, keep_long, half=3.0, q=0.35)
     diag["n_smooth"] = len(sx)
     if len(sx) < 8:
         if check_rule_c(at, ay, glitch, mad_sigma(ay)):
@@ -652,10 +803,10 @@ def analyze(ts, vs):
     # The spike detector uses a 90th-percentile series, which stays on
     # the upper operating level even when the cycle swings between two
     # levels and sampling is sparse.
-    sx_sp, sy_sp = smooth_series(at, ay, keep, half=3.0, q=0.9)
+    sx_sp, sy_sp = smooth_series(at, ay, keep, half=3.0, min_n=4, q=0.9)
     sp = None
     if len(sx_sp) >= 8:
-        sp = detect_spike(sx_sp, sy_sp, ts, vs, at, ay, keep, cut, sigma)
+        sp = detect_spike(sx_sp, sy_sp, sx, sy, ts, vs, at, ay, keep, cut, sigma)
     if sp is not None:
         onset, sdiag = sp
         diag.update(sdiag)
@@ -685,13 +836,34 @@ def analyze(ts, vs):
         top = sorted(post_y, reverse=True)[:3]
         peak = median(top)
         post_span = sx[-1] - sx[k]
-        # robust end test: median of the last quarter of the post segment
-        # minus the median of the quarter before it (medians ignore dips)
-        q1 = [post_y[i] for i in range(len(post_y))
-              if sx[k + i] >= sx[-1] - 0.25 * post_span]
-        q0 = [post_y[i] for i in range(len(post_y))
-              if sx[-1] - 0.5 * post_span <= sx[k + i] < sx[-1] - 0.25 * post_span]
-        end_diff = median(q1) - median(q0) if q1 and q0 else 0.0
+        # robust end test: median of the last 8 post days minus the
+        # median of the post days 8-16 days after the split (skipping
+        # the transition itself).  A step is flat after the transition
+        # so this is ~0; a slow rise keeps climbing so it stays
+        # positive.  The old last-quarter-vs-previous-quarter test
+        # failed slow rises: over one quarter a +0.25 rise moves only
+        # ~0.06.
+        post_rise = 0.0
+        late = [post_y[i] for i in range(len(post_y))
+                if sx[k + i] >= sx[-1] - 8.0]
+        mid_post = [post_y[i] for i in range(len(post_y))
+                    if sx[k] + 8.0 <= sx[k + i] < sx[k] + 16.0]
+        if not mid_post:
+            mid_post = post_y[:min(8, len(post_y))]
+        if late and mid_post:
+            post_rise = median(late) - median(mid_post)
+        if post_span < 30.0:
+            # short post: the [split+8, split+16] window overlaps the
+            # last 8 days, so the long-baseline test sees no slope;
+            # compare the last 4 days with the first 4 after the
+            # transition instead
+            late4 = post_y[-min(4, len(post_y)):]
+            early4 = [post_y[i] for i in range(len(post_y))
+                      if sx[k] + 5.0 <= sx[k + i] < sx[k] + 9.0]
+            if not early4:
+                early4 = post_y[:min(4, len(post_y))]
+            if late4 and early4:
+                post_rise = median(late4) - median(early4)
         # signed: only an UPWARD move counts as a change (a step down,
         # or a drop and later return, is no_change, not step_stable)
         if kind == "step":
@@ -702,8 +874,8 @@ def analyze(ts, vs):
         diag.update({"kind": kind, "split_day": round(sx[k], 1),
                      "improve": round(improve, 3), "shift": round(shift, 3),
                      "l_pre": round(l_pre, 3), "l_end": round(l_end, 3),
-                     "peak": round(peak, 3), "end_diff": round(end_diff, 3)})
-        thresh = max(MIN_SHIFT, 4.0 * sigma)
+                     "peak": round(peak, 3), "post_rise": round(post_rise, 3)})
+        thresh = max(MIN_SHIFT, 2.5 * sigma)
         if improve >= 0.30 and shift >= thresh:
             # pre-segment drift check for steps: a slow drift is not a step
             if kind == "step":
@@ -721,32 +893,105 @@ def analyze(ts, vs):
                 onset = bracket_onset(at, keep, sx[k])
                 onset = min(max(onset, ts[0]), ts[-1])
                 return "spike_recovery", round(onset, 4), diag
-            if kind == "rise":
-                # decelerating rise? the post segment's second-half slope
-                # well below its first-half slope means the rise bends
-                # down, and the segmenter's linear split lands early;
-                # only then does the quadratic refit help
-                post_x = sx[k:]
-                post_y = sy[k:]
+            # label first: a rise keeps climbing after the
+            # transition, a step is flat.  The onset estimator then
+            # follows the LABEL, not the segmenter's kind (a step the
+            # segmenter called a rise still needs the step walk-back,
+            # and a rise it called a step still needs the curve fit).
+            is_rise = post_rise > max(0.12, 2.0 * sigma)
+            post_x = sx[k:]
+            post_y = sy[k:]
+            if is_rise:
+                # A bending rise defeats a split search: the flat
+                # early part of an accelerating rise (or the flat tail
+                # of a decelerating one) looks like pre-change level,
+                # so any split lands off the knee.  Extrapolate the
+                # fitted curve back to the pre level instead.
                 h = len(post_x) // 2
                 s1 = _slope(post_x[:h], post_y[:h])
                 s2 = _slope(post_x[h:], post_y[h:])
-                if s1 > 0.0 and s2 < 0.85 * s1:
+                slope_all = _slope(post_x, post_y)
+                if s1 > 0.005 and s2 < 0.85 * s1:
+                    # decelerating: a line is meaningless on a concave
+                    # post.  Extrapolate the fitted quadratic only
+                    # when it genuinely fits better than a line (a
+                    # step's jump-and-flat post also bends, but its
+                    # quadratic extrapolates wildly); otherwise use the
+                    # constant-then-quadratic split, which is robust
+                    if _sse_quad(post_x, post_y) is not None and \
+                            _sse_quad(post_x, post_y) < 0.7 * _sse_line(post_x, post_y):
+                        cross = _quad_cross(post_x, post_y, l_pre)
+                    else:
+                        cross = None
+                    if cross is None:
+                        qday = quad_onset(bins, sx[k], seg)
+                        cross = qday if qday is not None else sx[k]
+                    cross = min(max(cross, sx[k] - 20.0), sx[k] + 15.0)
+                    onset = bracket_onset(at, keep, cross)
+                elif sigma > 0.15:
+                    # noisy series: the line fit is unstable, the
+                    # constant-then-quadratic split on the daily bins
+                    # is the stabler anchor
                     qday = quad_onset(bins, sx[k], seg)
-                    anchor = qday if qday is not None else sx[k]
-                    # the quadratic refit can jump too early (its
-                    # shallow early part matches noise); keep it near
-                    # the segmenter's split
-                    anchor = min(max(anchor, sx[k] - 6.0), sx[k] + 12.0)
+                    cross = qday if qday is not None else sx[k]
+                    cross = min(max(cross, sx[k] - 15.0), sx[k] + 15.0)
+                    onset = bracket_onset(at, keep, cross)
+                elif s1 > 0.005 and s2 > 1.18 * s1:
+                    # accelerating: the chord of a convex curve crosses
+                    # the pre level late, so extend the line fit 10
+                    # days before the split; the flat early part pulls
+                    # the crossing back to the knee
+                    ex = [x for x in sx if x >= sx[k] - 10.0]
+                    ey = [y for x, y in zip(sx, sy) if x >= sx[k] - 10.0]
+                    cross = _line_cross(ex, ey, l_pre)
+                    if cross is None:
+                        cross = sx[k]
+                    cross = min(max(cross, sx[k] - 20.0), sx[k] + 15.0)
+                    onset = bracket_onset(at, keep, cross)
+                elif (slope_all > 0.008
+                        and slope_all * (post_x[-1] - post_x[0]) > 0.25):
+                    # linear or accelerating rise with a
+                    # well-determined line: the onset is where the
+                    # fitted post line reaches the pre level (the
+                    # split itself is noisy; a dip in the pre segment
+                    # pulls it early).  Fit only the days clearly
+                    # above the pre level, so a flat pre-rise stretch
+                    # the split swallowed does not drag the line
+                    tx = [x for x, y in zip(post_x, post_y)
+                          if y >= l_pre + 0.2 * shift]
+                    ty = [y for x, y in zip(post_x, post_y)
+                          if y >= l_pre + 0.2 * shift]
+                    if len(tx) >= 8:
+                        cross = _line_cross(tx, ty, l_pre)
+                    else:
+                        cross = _line_cross(post_x, post_y, l_pre)
+                    if cross is None:
+                        cross = sx[k]
+                    cross = min(max(cross, sx[k] - 15.0), sx[k] + 15.0)
+                    onset = bracket_onset(at, keep, cross)
                 else:
-                    anchor = sx[k]
-                onset = bracket_onset(at, keep, anchor)
+                    # slow shallow rise: neither extrapolation is
+                    # stable, the split day is the best estimate
+                    onset = bracket_onset(at, keep, sx[k])
             else:
-                onset = bracket_onset(at, keep, sx[k])
+                # step: walk back from the split to where the smoothed
+                # series first leaves the pre level (the transition
+                # start, not its end, so a ramp's onset is its start);
+                # stop on two consecutive days at the pre level so a
+                # single noise dip does not cut the walk short, and
+                # never walk back more than 12 days (a pre-onset bump
+                # must not drag the onset into the flat past)
+                margin = max(0.15, 2.0 * sigma)
+                dep = k
+                while (dep - 2 >= 0 and sx[dep] > sx[k] - 12.0
+                        and sy[dep - 1] > l_pre + margin):
+                    if sy[dep - 2] <= l_pre + margin:
+                        break
+                    dep -= 1
+                onset = bracket_onset(at, keep, sx[dep])
             onset = min(max(onset, ts[0]), ts[-1])
-            if end_diff > max(0.12, 2.0 * sigma):
-                return "sustained_rise", round(onset, 4), diag
-            return "step_stable", round(onset, 4), diag
+            return ("sustained_rise" if is_rise else "step_stable"), \
+                round(onset, 4), diag
     return "no_change", None, diag
 
 
